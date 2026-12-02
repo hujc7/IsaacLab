@@ -3,11 +3,19 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
+import io
+import json
+import tempfile
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Literal
 
+import onnx
+import torch
+from onnx import helper
+
 from ..utils import configclass, replace
-from ..utils.io import export_onnx_model
+from ..utils.assets import read_file
+from ..utils.io import load_torchscript_model
 from .actuator_pd_cfg import DCMotorCfg
 
 if TYPE_CHECKING:
@@ -109,21 +117,16 @@ class ActuatorNetMLPCfg(DCMotorCfg):
             )
 
 
-def resolve_network_config(
-    cfg: ActuatorNetLSTMCfg | ActuatorNetMLPCfg, batch: int = 3, device: str = "cpu"
-) -> ActuatorNetLSTMCfg | ActuatorNetMLPCfg:
-    """Validate and translate a checkpoint config to the ONNX config consumed by either runtime.
+def resolve_network_config(cfg: ActuatorNetLSTMCfg | ActuatorNetMLPCfg) -> ActuatorNetLSTMCfg | ActuatorNetMLPCfg:
+    """Translate an authored actuator config to the metadata-bearing ONNX config consumed by either runtime.
 
-    Args:
-        cfg: Authored network configuration, left unchanged.
-        batch: Example batch size for checkpoint export.
-        device: Device used to prepare a legacy checkpoint.
-
-    Returns:
-        A copy referring to the prepared ONNX checkpoint.
+    Legacy TorchScript export uses a fixed CPU example batch with dynamic batch axes. LSTM inputs become
+    sequence first, and terminal torque squeezes become flattens so a one-joint batch keeps a non-scalar output.
+    The authored configuration is left unchanged.
     """
     cfg.validate_config(require_network=True)
-    if isinstance(cfg, ActuatorNetMLPCfg):
+    is_mlp = isinstance(cfg, ActuatorNetMLPCfg)
+    if is_mlp:
         metadata = dict(
             model_type="mlp",
             input_order=cfg.input_order,
@@ -132,6 +135,69 @@ def resolve_network_config(
             vel_scale=cfg.vel_scale,
             torque_scale=cfg.torque_scale,
         )
-        return replace(cfg, network_file=export_onnx_model(cfg.network_file, metadata, batch, device))
-    metadata = {"model_type": "lstm", "batch_first": cfg.batch_first}
-    return replace(cfg, network_file=export_onnx_model(cfg.network_file, metadata, batch, device), batch_first=False)
+    else:
+        metadata = {"model_type": "lstm", "batch_first": cfg.batch_first}
+    if cfg.network_file.endswith(".onnx"):
+        model = onnx.load_model(read_file(cfg.network_file))
+        props = {prop.key: prop.value for prop in model.metadata_props}
+        metadata = {**json.loads(props.get("metadata", "{}")), **metadata}
+    else:
+        extra = {"metadata.json": ""}
+        module = load_torchscript_model(cfg.network_file, extra_files=extra)
+        metadata = {**json.loads(extra["metadata.json"] or "{}"), **metadata}
+        batch = 3  # A non-singleton example keeps legacy squeezes from specializing to scalars.
+        if not is_mlp:
+            state = torch.zeros(module.lstm.num_layers, batch, module.lstm.hidden_size, device="cpu")
+            metadata["batch_first"] = module.lstm.batch_first
+            shape = (batch, 1, 2) if module.lstm.batch_first else (1, batch, 2)
+            inputs = (torch.zeros(shape, device="cpu"), (state, state))
+            names, outputs = ["input", "h0", "c0"], ["torque", "h1", "c1"]
+            axes = {
+                "input": {0 if module.lstm.batch_first else 1: "batch"},
+                "torque": {0: "batch"},
+                **{name: {1: "batch"} for name in names[1:] + outputs[1:]},
+            }
+        else:
+            inputs = (torch.zeros(batch, 2 * len(cfg.input_idx), device="cpu"),)
+            names, outputs = ["input"], ["torque"]
+            axes = {name: {0: "batch"} for name in names + outputs}
+        exported = io.BytesIO()
+        torch.onnx.export(
+            module, inputs, exported, input_names=names, output_names=outputs, dynamic_axes=axes, dynamo=False
+        )
+        model = onnx.load_model_from_string(exported.getvalue())
+        props = {}
+    if not is_mlp and metadata["batch_first"]:
+        original_name = model.graph.input[0].name
+        input_name = original_name + "__sequence_first"
+        model.graph.node.insert(0, helper.make_node("Transpose", [input_name], [original_name], perm=[1, 0, 2]))
+        model.graph.input[0].CopyFrom(
+            helper.make_tensor_value_info(input_name, onnx.TensorProto.FLOAT, [1, "batch", 2])
+        )
+        metadata["batch_first"] = False
+    metadata.update(input_name=model.graph.input[0].name, output_name=model.graph.output[0].name)
+    if not is_mlp:
+        metadata.update(
+            hidden_in_name=model.graph.input[1].name,
+            cell_in_name=model.graph.input[2].name,
+            hidden_out_name=model.graph.output[1].name,
+            cell_out_name=model.graph.output[2].name,
+        )
+        dimensions = model.graph.input[1].type.tensor_type.shape.dim
+        metadata.update(num_layers=dimensions[0].dim_value, hidden_size=dimensions[2].dim_value)
+    torque = model.graph.output[0]
+    for node in model.graph.node:
+        if node.op_type == "Squeeze" and torque.name in node.output:
+            node.op_type = "Flatten"
+            del node.input[1:]
+            del node.attribute[:]
+            node.attribute.append(helper.make_attribute("axis", 1))
+            torque.type.tensor_type.shape.ClearField("dim")
+            torque.type.tensor_type.shape.dim.add().dim_param = "batch"
+            torque.type.tensor_type.shape.dim.add().dim_value = 1
+    onnx.helper.set_model_props(model, {**props, "metadata": json.dumps(metadata)})
+    with tempfile.NamedTemporaryFile(suffix=".onnx", delete=False) as checkpoint:
+        onnx.save_model(model, checkpoint.name)
+    if is_mlp:
+        return replace(cfg, network_file=checkpoint.name)
+    return replace(cfg, network_file=checkpoint.name, batch_first=False)

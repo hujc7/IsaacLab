@@ -34,18 +34,8 @@ class _NetworkActuator(DCMotor):
     Warp kernels write into the base actuator's preallocated effort buffers through cached Warp views.
     """
 
-    def __init__(
-        self,
-        cfg: ActuatorNetLSTMCfg | ActuatorNetMLPCfg,
-        joint_names: list[str],
-        joint_ids: slice | torch.Tensor,
-        num_envs: int,
-        device: str,
-        *args,
-        **kwargs,
-    ):
-        cfg = resolve_network_config(cfg, num_envs * len(joint_names), device)
-        super().__init__(cfg, joint_names, joint_ids, num_envs, device, *args, **kwargs)
+    def __init__(self, cfg: ActuatorNetLSTMCfg | ActuatorNetMLPCfg, *args, **kwargs):
+        super().__init__(resolve_network_config(cfg), *args, **kwargs)
         self.network = OnnxRuntime(self.cfg.network_file, device=self._device)
         self._computed_effort = wp.from_torch(self.computed_effort)
         self._applied_effort = wp.from_torch(self.applied_effort)

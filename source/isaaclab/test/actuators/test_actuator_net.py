@@ -299,6 +299,8 @@ def test_mlp_history_keeps_its_window(tmp_path, device, input_idx, input_order, 
 
 def test_runtime_keeps_configuration_validation_and_checkpoint_translation_outside(source_checkout_root):
     """Runtime setup consumes resolved config; validation and legacy conversion stay with their owners."""
+    # Checkpoint preparation belongs to actuator config, with no separate generic ONNX IO owner.
+    assert not (source_checkout_root / "source/isaaclab/isaaclab/utils/io/onnx.py").exists()
     path = source_checkout_root / "source/isaaclab/isaaclab/actuators/actuator_net.py"
     tree = ast.parse(path.read_text())
     assert not any(isinstance(node, ast.Raise) for node in ast.walk(tree))
