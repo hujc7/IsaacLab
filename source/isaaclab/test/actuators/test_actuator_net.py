@@ -5,6 +5,8 @@
 
 """Resets of the neural-network actuators by environment mask, recorded in a CUDA graph."""
 
+import ast
+
 import pytest
 import torch
 import warp as wp
@@ -56,7 +58,8 @@ def _export_onnx(network: torch.nn.Module, path):
     )
 
 
-def _actuator(cfg_class, network: torch.nn.Module, tmp_path, device: str, network_format: str = "pt", **cfg):
+def _actuator(cfg_class, network, tmp_path, device, network_format="pt", shape=(3, 2), **cfg):
+    num_envs, num_joints = shape
     network_file = tmp_path / f"network.{network_format}"
     if network_format == "onnx":
         _export_onnx(network, network_file)
@@ -70,7 +73,13 @@ def _actuator(cfg_class, network: torch.nn.Module, tmp_path, device: str, networ
         actuator_velocity_limit=7.5,
         **cfg,
     )
-    return instantiate(cfg, joint_names=["joint_0", "joint_1"], joint_ids=[0, 1], num_envs=3, device=device)
+    return instantiate(
+        cfg,
+        joint_names=[f"joint_{i}" for i in range(num_joints)],
+        joint_ids=list(range(num_joints)),
+        num_envs=num_envs,
+        device=device,
+    )
 
 
 def _record_masked_reset(actuator, mask: wp.array) -> wp.Graph:
@@ -176,49 +185,56 @@ def test_compute_replays_from_a_warp_graph(tmp_path, device, model):
 
 
 @pytest.mark.parametrize("device", test_devices())
-@pytest.mark.parametrize("network_format", ["pt", "onnx"])
-def test_lstm_state_carries_across_steps(tmp_path, device, network_format):
+@pytest.mark.parametrize(
+    "num_envs,num_joints,network_format", [(3, 2, "pt"), (3, 2, "onnx"), (1, 1, "pt"), (1, 1, "onnx")]
+)
+def test_lstm_state_carries_across_steps(tmp_path, device, num_envs, num_joints, network_format):
     """Computed torque follows the network with its hidden and cell states carried from step to step and zeroed by
     partial resets, with a TorchScript or an ONNX network file; the applied torque is clipped as the Torch DC motor
     clips it."""
     network = _TorqueLSTM()
-    actuator = _actuator(ActuatorNetLSTMCfg, network, tmp_path, device, network_format)
+    actuator = _actuator(ActuatorNetLSTMCfg, network, tmp_path, device, network_format, shape=(num_envs, num_joints))
     network = network.to(device)
-    state = (torch.zeros(2, 6, 4, device=device), torch.zeros(2, 6, 4, device=device))
-    joints = torch.arange(6.0, device=device).reshape(3, 2)
+    state_shape = (2, num_envs * num_joints, 4)
+    state = (torch.zeros(state_shape, device=device), torch.zeros(state_shape, device=device))
+    joints = torch.arange(float(num_envs * num_joints), device=device).reshape(num_envs, num_joints)
     for step in range(6):
         if step == 3:
-            actuator.reset(env_ids=torch.tensor([0, 2], dtype=torch.int32, device=device))
+            actuator.reset(env_ids=torch.arange(0, num_envs, 2, dtype=torch.int32, device=device))
             for s in state:
-                s.view(2, 3, 2, 4)[:, [0, 2]] = 0.0
+                s.view(2, num_envs, num_joints, 4)[:, ::2] = 0.0
         position = joints * 0.1 + step * 0.05
         desired = position + joints * 0.03 + step * 0.07
         velocity = joints * 0.2 - step * 0.03
         x = torch.stack([(desired - position).flatten(), velocity.flatten()], dim=1).unsqueeze(1)
         with torch.no_grad():
             torque, state = network(x, state)
-        expected = torque.reshape(3, 2)
+        expected = torque.reshape(num_envs, num_joints)
         actuator.compute(ArticulationActions(joint_positions=desired), position, velocity)
+        torch.testing.assert_close(actuator.sea_input, x)
         torch.testing.assert_close(actuator.computed_effort, expected)
         torch.testing.assert_close(actuator.applied_effort, DCMotor._clip_effort(actuator, expected, velocity))
 
 
-def test_mlp_rejects_invalid_history_before_loading_checkpoint(tmp_path):
-    """The configured history error takes precedence over checkpoint I/O."""
+@pytest.mark.parametrize(
+    "input_idx,input_order,error", [([0, -2], "pos_vel", IndexError), ([0], "invalid", ValueError)]
+)
+def test_mlp_config_rejects_invalid_preprocessing(tmp_path, input_idx, input_order, error):
+    """Preprocessing is rejected by configuration validation before checkpoint I/O or actuator construction."""
     cfg = ActuatorNetMLPCfg(
         joint_names_expr=["joint_.*"],
         network_file=str(tmp_path / "missing-network.pt"),
         saturation_effort=120.0,
         actuator_effort_limit=80.0,
         actuator_velocity_limit=7.5,
-        input_idx=[0, -2],
+        input_idx=input_idx,
         pos_scale=1.0,
         vel_scale=1.0,
         torque_scale=1.0,
-        input_order="pos_vel",
+        input_order=input_order,
     )
-    with pytest.raises(IndexError, match="MLP actuator history indices"):
-        instantiate(cfg, joint_names=["joint_0", "joint_1"], joint_ids=[0, 1], num_envs=3, device="cpu")
+    with pytest.raises(error):
+        cfg.validate()
 
 
 @pytest.mark.parametrize("device", test_devices())
@@ -279,3 +295,17 @@ def test_mlp_history_keeps_its_window(tmp_path, device, input_idx, input_order, 
         torch.testing.assert_close(actuator.applied_effort, DCMotor._clip_effort(actuator, expected, velocity))
         clipped |= not torch.equal(actuator.applied_effort, actuator.computed_effort)
     assert clipped
+
+
+def test_runtime_keeps_configuration_validation_and_checkpoint_translation_outside(source_checkout_root):
+    """Runtime setup consumes resolved config; validation and legacy conversion stay with their owners."""
+    path = source_checkout_root / "source/isaaclab/isaaclab/actuators/actuator_net.py"
+    tree = ast.parse(path.read_text())
+    assert not any(isinstance(node, ast.Raise) for node in ast.walk(tree))
+    assert not any(
+        isinstance(node, ast.Attribute)
+        and isinstance(node.value, ast.Name)
+        and node.value.id == "torch"
+        and node.attr in {"jit", "onnx"}
+        for node in ast.walk(tree)
+    )

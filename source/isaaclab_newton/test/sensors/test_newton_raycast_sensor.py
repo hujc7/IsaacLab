@@ -260,15 +260,14 @@ def test_drift_follows_the_environment_seed(sim):
     """An explicit seed, as ``env.reset(seed=...)`` sets, restarts the drift sequence; unseeded resets advance it.
 
     Resets do not draw from torch's generator, and new storage, as after a simulation stop and play, starts the
-    drift sequence of the current seed again. Two ray casters on the same prim with the same drift ranges draw
-    different drift after every seed, and a ray caster built later with the same configuration, as in a second
-    environment instance, repeats the drift.
+    drift sequence of the current seed again. Different configured drift seeds produce independent streams.
+    Offsets and visualization settings do not change a stream; another sensor with the same drift seed repeats it.
     """
     scene_cfg = RaycastTestSceneCfg(num_envs=2)
     scene_cfg.raycast.drift_range = (0.01, 0.05)
     twin_offset = NewtonRaycastSensorCfg.OffsetCfg(pos=(0.1, 0.0, -RAY_OFFSET))
-    scene_cfg.raycast_twin = replace(scene_cfg.raycast, offset=twin_offset)
-    scene_cfg.raycast_copy = scene_cfg.raycast.copy()
+    scene_cfg.raycast_twin = replace(scene_cfg.raycast, offset=twin_offset, drift_seed=1)
+    scene_cfg.raycast_copy = replace(scene_cfg.raycast, offset=twin_offset, debug_vis=True)
     scene = InteractiveScene(scene_cfg)
     sim.reset()
     sensor: NewtonRaycastSensor = scene["raycast"]

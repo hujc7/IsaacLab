@@ -439,6 +439,9 @@ before changing an interface. Apply these rules when adding code or cleaning up 
   required attribute; express optional fields explicitly in the interface.
   Use concrete defaults for known empty selections. Reserve ``None`` for a distinct policy or lifecycle
   state, such as choosing an environment's frame rate or waiting for a client to connect.
+* Translate legacy neural checkpoint configurations before runtime setup and share checkpoint preparation
+  across Isaac Lab and Newton. Keep preprocessing validation in the actuator config's ``validate_config``.
+  Declare random-stream identity explicitly; do not derive it by serializing unrelated configuration fields.
 * Give each piece of state and validation one owner. Consumers should use the owner's contract instead
   of repairing results or maintaining duplicate state. Cache derived values only when their lifetime and
   invalidation are clear; do not expose mutable cached results for callers to modify accidentally.

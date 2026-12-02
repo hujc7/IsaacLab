@@ -6,36 +6,22 @@
 
 """TorchScript I/O utilities."""
 
-import os
-
 import torch
 
+from ..assets import read_file
 
-def load_torchscript_model(model_path: str, device: str = "cpu") -> torch.nn.Module:
-    """Load a TorchScript model from the specified path.
 
-    This function only loads TorchScript models (.pt or .pth files created with torch.jit.save).
-    It will not work with raw PyTorch checkpoints (.pth files created with torch.save).
+def load_torchscript_model(
+    model_path: str, device: str = "cpu", *, extra_files: dict[str, str] | None = None
+) -> torch.jit.ScriptModule:
+    """Load an evaluation-mode TorchScript checkpoint through the shared local or remote asset reader.
 
     Args:
-        model_path (str): Path to the TorchScript model file (.pt or .pth)
-        device (str, optional): Device to load the model on. Defaults to 'cpu'.
+        model_path: TorchScript checkpoint path, local or remote.
+        device: Device on which to load the module.
+        extra_files: Optional mapping populated with embedded files, such as actuator metadata.
 
     Returns:
-        torch.nn.Module: The loaded TorchScript model in evaluation mode
-
-    Raises:
-        FileNotFoundError: If the model file does not exist.
-        RuntimeError: If the file cannot be loaded as a TorchScript model.
+        The loaded TorchScript module in evaluation mode.
     """
-    if not os.path.exists(model_path):
-        raise FileNotFoundError(f"TorchScript model file not found: {model_path}")
-
-    try:
-        model = torch.jit.load(model_path, map_location=device)
-    except Exception as exc:
-        raise RuntimeError(f"Failed to load TorchScript model from {model_path}") from exc
-
-    model.eval()
-    print(f"Successfully loaded TorchScript model from {model_path}")
-    return model
+    return torch.jit.load(read_file(model_path), map_location=device, _extra_files=extra_files).eval()

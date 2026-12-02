@@ -42,10 +42,10 @@ from isaaclab.sim import SimulationCfg, SimulationContext
 from isaaclab.sim.schemas.schemas_actuators import (
     author_actuator_prims,
     define_actuator_properties,
-    resave_checkpoint_with_metadata,
 )
 from isaaclab.test.utils import DeviceScope, test_devices
 from isaaclab.test.utils.actuator_equivalence import make_dummy_lstm_checkpoint, make_dummy_mlp_checkpoint
+from isaaclab.utils.io import export_onnx_model
 
 _JOINT_NAMES = ["pd_a", "pd_b", "dc_a", "dc_b", "remote_a", "remote_b"]
 
@@ -165,8 +165,8 @@ def test_checkpoint_metadata_rejects_pickle_without_deserializing(monkeypatch, t
     torch.save({"model": _PickleMarker(str(marker_path))}, checkpoint_path)
     monkeypatch.setattr("isaaclab.utils.assets.retrieve_file_path", lambda _: str(checkpoint_path))
 
-    with pytest.raises(ValueError, match="expected a TorchScript archive"):
-        resave_checkpoint_with_metadata(str(checkpoint_path), {})
+    with pytest.raises(RuntimeError):
+        export_onnx_model(str(checkpoint_path), {})
 
     assert not marker_path.exists()
 
@@ -205,9 +205,9 @@ def test_checkpoint_export_preserves_metadata_and_variable_batches(kind, device)
     converted_path = None
     try:
         original = torch.jit.load(path).eval()
-        converted_path = resave_checkpoint_with_metadata(path, {"model_type": kind, "torque_scale": 3.0})
-        converted, metadata = load_checkpoint(converted_path)
-        original, converted = original.to(device), converted.to(device)
+        converted_path = export_onnx_model(path, {"model_type": kind, "torque_scale": 3.0})
+        converted, metadata = load_checkpoint(converted_path, device=device)
+        original = original.to(device)
         assert metadata["model_type"] == kind
         assert metadata["torque_scale"] == 3.0
         if kind == "mlp":
@@ -222,7 +222,12 @@ def test_checkpoint_export_preserves_metadata_and_variable_batches(kind, device)
                 hidden = torch.randn(1, batch_size, 4, device=device)
                 cell = torch.randn_like(hidden)
                 args = (torch.randn(batch_size, 1, 2, device=device), (hidden, cell))
-            torch.testing.assert_close(converted(*args), original(*args))
+            buffers = [args[0]] if kind == "mlp" else [args[0].reshape(1, batch_size, 2), *args[1]]
+            actual = converted({spec.name: wp.from_torch(value) for spec, value in zip(converted.inputs, buffers)})
+            expected = original(*args)
+            values = [expected] if kind == "mlp" else [expected[0], *expected[1]]
+            for spec, value in zip(converted.outputs, values):
+                torch.testing.assert_close(wp.to_torch(actual[spec.name]), value.reshape(actual[spec.name].shape))
     finally:
         Path(path).unlink()
         if converted_path is not None:
@@ -339,10 +344,10 @@ def test_configuration_overrides_only_the_values_it_sets(tmp_path, caplog):
     asset.GetPrimAtPath("/World/Robot/remote_keep_actuator").GetRelationship("newton:targets").SetTargets(
         ["/World/Robot/remote_keep"]
     )
-    checkpoint = tmp_path / "mlp.pt2"
+    checkpoint = tmp_path / "mlp.onnx"
     original = make_dummy_mlp_checkpoint()
     try:
-        Path(resave_checkpoint_with_metadata(original, {"model_type": "mlp"})).replace(checkpoint)
+        Path(export_onnx_model(original, {"model_type": "mlp"})).replace(checkpoint)
     finally:
         Path(original).unlink()
     joint = UsdPhysics.RevoluteJoint.Define(asset, "/World/Robot/mlp")

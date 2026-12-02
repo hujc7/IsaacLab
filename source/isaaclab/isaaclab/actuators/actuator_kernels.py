@@ -155,22 +155,6 @@ Network actuator kernels.
 """
 
 
-@wp.func
-def dc_motor_clip(
-    effort: wp.float32,
-    joint_vel: wp.float32,
-    saturation_effort: wp.float32,
-    vel_at_effort_lim: wp.float32,
-    velocity_limit: wp.float32,
-    effort_limit: wp.float32,
-) -> wp.float32:
-    """Clip an effort to the DC motor's torque-speed limits, as ``DCMotor._clip_effort`` does."""
-    vel = wp.min(wp.max(joint_vel, -vel_at_effort_lim), vel_at_effort_lim)
-    max_effort = wp.min(saturation_effort * (1.0 - vel / velocity_limit), effort_limit)
-    min_effort = wp.max(saturation_effort * (-1.0 - vel / velocity_limit), -effort_limit)
-    return wp.min(wp.max(effort, min_effort), max_effort)
-
-
 @wp.kernel(enable_backward=False)
 def scale_and_clip_torque(
     # input
@@ -192,14 +176,11 @@ def scale_and_clip_torque(
     env_id, joint = wp.tid()
     effort = torque[env_id * computed_effort.shape[1] + joint] * torque_scale
     computed_effort[env_id, joint] = effort
-    applied_effort[env_id, joint] = dc_motor_clip(
-        effort,
-        joint_vel[env_id, joint],
-        saturation_effort[env_id, joint],
-        vel_at_effort_lim[env_id, joint],
-        velocity_limit[env_id, joint],
-        effort_limit[env_id, joint],
-    )
+    vel = wp.clamp(joint_vel[env_id, joint], -vel_at_effort_lim[env_id, joint], vel_at_effort_lim[env_id, joint])
+    speed = vel / velocity_limit[env_id, joint]
+    upper = wp.min(saturation_effort[env_id, joint] * (1.0 - speed), effort_limit[env_id, joint])
+    lower = wp.max(saturation_effort[env_id, joint] * (-1.0 - speed), -effort_limit[env_id, joint])
+    applied_effort[env_id, joint] = wp.clamp(effort, lower, upper)
 
 
 @wp.kernel(enable_backward=False)
@@ -217,8 +198,8 @@ def write_lstm_input(
     """
     env_id, joint = wp.tid()
     row = env_id * joint_pos.shape[1] + joint
-    network_input[row, 0, 0] = joint_pos_target[env_id, joint] - joint_pos[env_id, joint]
-    network_input[row, 0, 1] = joint_vel[env_id, joint]
+    network_input[0, row, 0] = joint_pos_target[env_id, joint] - joint_pos[env_id, joint]
+    network_input[0, row, 1] = joint_vel[env_id, joint]
 
 
 @wp.func

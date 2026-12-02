@@ -6,7 +6,8 @@
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Literal
 
-from ..utils import configclass
+from ..utils import configclass, replace
+from ..utils.io import export_onnx_model
 from .actuator_pd_cfg import DCMotorCfg
 
 if TYPE_CHECKING:
@@ -25,6 +26,17 @@ class ActuatorNetLSTMCfg(DCMotorCfg):
     network_file: str | None = None
     """Checkpoint path: an ONNX model (``.onnx``), or a TorchScript module exported to ONNX when the actuator loads.
     Required unless a USD actuator provides one (``use_newton_actuators`` only)."""
+
+    batch_first: bool = True
+    """Whether an ONNX source checkpoint takes ``(batch, 1, 2)`` input. False selects ``(1, batch, 2)``.
+
+    Legacy TorchScript checkpoints declare their layout in the serialized LSTM. Resolved configs use sequence first.
+    """
+
+    def validate_config(self, *, require_network: bool = False) -> None:
+        """Require a checkpoint when constructing an Isaac Lab network actuator."""
+        if require_network and self.network_file is None:
+            raise ValueError("network_file must be provided for the Isaac Lab neural actuator model.")
 
 
 @configclass
@@ -65,7 +77,7 @@ class ActuatorNetMLPCfg(DCMotorCfg):
     time-step in the past. The allocated history length is `max(input_idx) + 1`.
     """
 
-    def validate_config(self) -> None:
+    def validate_config(self, *, require_network: bool = False) -> None:
         """Require MLP preprocessing settings together with a replacement checkpoint.
 
         Raises:
@@ -78,6 +90,8 @@ class ActuatorNetMLPCfg(DCMotorCfg):
             "vel_scale": self.vel_scale,
             "torque_scale": self.torque_scale,
         }
+        if require_network and self.network_file is None:
+            raise ValueError("network_file must be provided for the Isaac Lab neural actuator model.")
         if self.network_file is None:
             if any(value is not None for value in metadata.values()):
                 raise ValueError("network_file is required when configuring MLP checkpoint metadata.")
@@ -85,3 +99,39 @@ class ActuatorNetMLPCfg(DCMotorCfg):
         missing = [name for name, value in metadata.items() if value is None]
         if missing:
             raise ValueError(f"network_file requires MLP metadata fields: {', '.join(missing)}.")
+
+        history_length = max(self.input_idx) + 1
+        if min(self.input_idx) < -history_length:
+            raise IndexError(f"MLP actuator history indices must be at least {-history_length}.")
+        if self.input_order not in ("pos_vel", "vel_pos"):
+            raise ValueError(
+                f"Invalid input order for MLP actuator net: {self.input_order}. Must be 'pos_vel' or 'vel_pos'."
+            )
+
+
+def resolve_network_config(
+    cfg: ActuatorNetLSTMCfg | ActuatorNetMLPCfg, batch: int = 3, device: str = "cpu"
+) -> ActuatorNetLSTMCfg | ActuatorNetMLPCfg:
+    """Validate and translate a checkpoint config to the ONNX config consumed by either runtime.
+
+    Args:
+        cfg: Authored network configuration, left unchanged.
+        batch: Example batch size for checkpoint export.
+        device: Device used to prepare a legacy checkpoint.
+
+    Returns:
+        A copy referring to the prepared ONNX checkpoint.
+    """
+    cfg.validate_config(require_network=True)
+    if isinstance(cfg, ActuatorNetMLPCfg):
+        metadata = dict(
+            model_type="mlp",
+            input_order=cfg.input_order,
+            input_idx=list(cfg.input_idx),
+            pos_scale=cfg.pos_scale,
+            vel_scale=cfg.vel_scale,
+            torque_scale=cfg.torque_scale,
+        )
+        return replace(cfg, network_file=export_onnx_model(cfg.network_file, metadata, batch, device))
+    metadata = {"model_type": "lstm", "batch_first": cfg.batch_first}
+    return replace(cfg, network_file=export_onnx_model(cfg.network_file, metadata, batch, device), batch_first=False)
