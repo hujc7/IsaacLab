@@ -303,6 +303,13 @@ def test_runtime_keeps_configuration_validation_and_checkpoint_translation_outsi
     assert not (source_checkout_root / "source/isaaclab/isaaclab/utils/io/onnx.py").exists()
     path = source_checkout_root / "source/isaaclab/isaaclab/actuators/actuator_net.py"
     tree = ast.parse(path.read_text())
+    classes = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    assert {node.name for node in classes} == {"ActuatorNetLSTM", "ActuatorNetMLP"}
+    assert all(
+        len(node.bases) == 1 and isinstance(node.bases[0], ast.Name) and node.bases[0].id == "DCMotor"
+        for node in classes
+    )
+    assert not any(isinstance(node, ast.FunctionDef) and node.name == "_apply_torque" for node in ast.walk(tree))
     assert not any(isinstance(node, ast.Raise) for node in ast.walk(tree))
     assert not any(
         isinstance(node, ast.Attribute)

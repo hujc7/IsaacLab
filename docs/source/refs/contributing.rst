@@ -430,6 +430,8 @@ before changing an interface. Apply these rules when adding code or cleaning up 
   a one-line helper merely to rename an obvious operation. Introduce a helper when it removes meaningful
   duplication or gives a coherent, non-trivial operation a useful name; its benefit should outweigh the
   need to jump to another definition to understand the caller.
+  Keep concrete actuator lifecycles direct. Do not introduce an intermediate base class solely to share
+  short initialization and kernel-launch wiring; reuse the computation kernel directly.
   When retiring a workflow, remove its unused helper chains and tests that only preserve those helpers.
   Name nontrivial predicates when that makes a branch easier to read, keeping the operation inline.
   Avoid aliases such as ``cfg = visualizer.cfg`` that only shorten direct attribute access.

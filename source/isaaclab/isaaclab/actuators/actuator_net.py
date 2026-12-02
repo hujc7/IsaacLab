@@ -28,51 +28,7 @@ from .actuator_net_cfg import ActuatorNetLSTMCfg, ActuatorNetMLPCfg, resolve_net
 from .actuator_pd import DCMotor
 
 
-class _NetworkActuator(DCMotor):
-    """A DC motor whose torque comes from a network that Warp-NN runs, so a Warp graph can record its compute.
-
-    Warp kernels write into the base actuator's preallocated effort buffers through cached Warp views.
-    """
-
-    def __init__(self, cfg: ActuatorNetLSTMCfg | ActuatorNetMLPCfg, *args, **kwargs):
-        super().__init__(resolve_network_config(cfg), *args, **kwargs)
-        self.network = OnnxRuntime(self.cfg.network_file, device=self._device)
-        self._computed_effort = wp.from_torch(self.computed_effort)
-        self._applied_effort = wp.from_torch(self.applied_effort)
-        # Warp views of the motor limits the clip reads; the limits are written in place, so the views stay valid
-        self._motor_limits = tuple(
-            wp.from_torch(limit)
-            for limit in (
-                self._saturation_effort,
-                self._vel_at_effort_lim,
-                self.actuator_velocity_limit,
-                self.actuator_effort_limit,
-            )
-        )
-
-    def _apply_torque(
-        self, control_action: ArticulationActions, torque: wp.array, joint_vel: torch.Tensor, torque_scale: float
-    ) -> ArticulationActions:
-        """Scale the network torque, clip it to the motor limits, and return it as the joint efforts."""
-        wp.launch(
-            scale_and_clip_torque,
-            dim=(self._num_envs, self.num_joints),
-            inputs=[
-                torque.reshape((self._num_envs * self.num_joints,)),
-                wp.from_torch(joint_vel),
-                torque_scale,
-                *self._motor_limits,
-            ],
-            outputs=[self._computed_effort, self._applied_effort],
-            device=self._device,
-        )
-        control_action.joint_efforts = self.applied_effort
-        control_action.joint_positions = None
-        control_action.joint_velocities = None
-        return control_action
-
-
-class ActuatorNetLSTM(_NetworkActuator):
+class ActuatorNetLSTM(DCMotor):
     """Actuator model based on recurrent neural network (LSTM).
 
     Unlike the MLP implementation :cite:t:`hwangbo2019learning`, this class implements
@@ -89,12 +45,21 @@ class ActuatorNetLSTM(_NetworkActuator):
     """The configuration of the actuator model."""
 
     def __init__(self, cfg: ActuatorNetLSTMCfg, *args, **kwargs):
-        super().__init__(cfg, *args, **kwargs)
+        super().__init__(resolve_network_config(cfg), *args, **kwargs)
+        self.network = OnnxRuntime(self.cfg.network_file, device=self._device)
+        self._effort_buffers = [wp.from_torch(effort) for effort in (self.computed_effort, self.applied_effort)]
+        # Warp views of the motor limits the clip reads; the limits are written in place, so the views stay valid
+        self._motor_limits = tuple(
+            wp.from_torch(limit)
+            for limit in (
+                self._saturation_effort,
+                self._vel_at_effort_lim,
+                self.actuator_velocity_limit,
+                self.actuator_effort_limit,
+            )
+        )
 
         batch = self._num_envs * self.num_joints
-
-        # an ONNX file keeps the names it was exported with: the input, the hidden state, then the cell state
-        self._network_output_names = [spec.name for spec in self.network.outputs]
 
         # create buffers for the network input and the LSTM states, one row per (env, joint)
         num_layers, _, hidden_dim = self.network.inputs[1].shape
@@ -148,14 +113,29 @@ class ActuatorNetLSTM(_NetworkActuator):
         )
         # run network inference; its new states are the ones the next step reads
         outputs = self.network(self._network_inputs)
-        torque, hidden_state, cell_state = (outputs[name] for name in self._network_output_names)
+        torque, hidden_state, cell_state = (outputs[spec.name] for spec in self.network.outputs)
         wp.copy(self._hidden_state, hidden_state)
         wp.copy(self._cell_state, cell_state)
         # clip the torque based on the motor limits
-        return self._apply_torque(control_action, torque, joint_vel, 1.0)
+        wp.launch(
+            scale_and_clip_torque,
+            dim=(self._num_envs, self.num_joints),
+            inputs=[
+                torque.reshape((self._num_envs * self.num_joints,)),
+                wp.from_torch(joint_vel),
+                1.0,
+                *self._motor_limits,
+            ],
+            outputs=self._effort_buffers,
+            device=self._device,
+        )
+        control_action.joint_efforts = self.applied_effort
+        control_action.joint_positions = None
+        control_action.joint_velocities = None
+        return control_action
 
 
-class ActuatorNetMLP(_NetworkActuator):
+class ActuatorNetMLP(DCMotor):
     """Actuator model based on multi-layer perceptron and joint history.
 
     Many times the analytical model is not sufficient to capture the actuator dynamics, the
@@ -178,14 +158,23 @@ class ActuatorNetMLP(_NetworkActuator):
     """The configuration of the actuator model."""
 
     def __init__(self, cfg: ActuatorNetMLPCfg, *args, **kwargs):
-        super().__init__(cfg, *args, **kwargs)
+        super().__init__(resolve_network_config(cfg), *args, **kwargs)
+        self.network = OnnxRuntime(self.cfg.network_file, device=self._device)
+        self._effort_buffers = [wp.from_torch(effort) for effort in (self.computed_effort, self.applied_effort)]
+        # Warp views of the motor limits the clip reads; the limits are written in place, so the views stay valid
+        self._motor_limits = tuple(
+            wp.from_torch(limit)
+            for limit in (
+                self._saturation_effort,
+                self._vel_at_effort_lim,
+                self.actuator_velocity_limit,
+                self.actuator_effort_limit,
+            )
+        )
 
         history_length = max(self.cfg.input_idx) + 1
         # the history samples the network reads; negative indices count back from the oldest sample
         indices = [index % history_length for index in self.cfg.input_idx]
-
-        # an ONNX file keeps the input and output names it was exported with
-        self._network_output_name = self.network.outputs[0].name
 
         # create buffers for MLP history, newest sample first
         history_shape = (self._num_envs, history_length, self.num_joints)
@@ -238,6 +227,21 @@ class ActuatorNetMLP(_NetworkActuator):
             device=self._device,
         )
         # run network inference
-        torque = self.network(self._network_inputs)[self._network_output_name]
+        torque = self.network(self._network_inputs)[self.network.outputs[0].name]
         # scale the torque and clip it based on the motor limits
-        return self._apply_torque(control_action, torque, joint_vel, self.cfg.torque_scale)
+        wp.launch(
+            scale_and_clip_torque,
+            dim=(self._num_envs, self.num_joints),
+            inputs=[
+                torque.reshape((self._num_envs * self.num_joints,)),
+                wp.from_torch(joint_vel),
+                self.cfg.torque_scale,
+                *self._motor_limits,
+            ],
+            outputs=self._effort_buffers,
+            device=self._device,
+        )
+        control_action.joint_efforts = self.applied_effort
+        control_action.joint_positions = None
+        control_action.joint_velocities = None
+        return control_action
