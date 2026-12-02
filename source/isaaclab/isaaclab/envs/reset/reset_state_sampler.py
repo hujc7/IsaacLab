@@ -23,6 +23,7 @@ from isaaclab.utils import instantiate
 from isaaclab.utils.warp import ProxyArray
 from isaaclab.utils.warp.memory import resolve_1d_mask
 
+from ...utils.warp.kernels import initialize_rng_state
 from .reset_state_sampler_cfg import ResetStateSamplerCfg
 from .sampling_scores import SamplingScore
 
@@ -156,7 +157,7 @@ class ResetStateSampler:
         Assignments, outcome history, metric values, and the configured initial seed remain unchanged.
         """
         seed = (int(seed) + 2**31) % 2**32 - 2**31
-        wp.launch(_initialize_rng, self.num_envs, [seed, self._rng], device=self.device)
+        wp.launch(initialize_rng_state, self.num_envs, [seed, self._rng], device=self.device)
 
     def reset(
         self,
@@ -338,12 +339,6 @@ class ResetStateSampler:
         if not isinstance(result, wp.array) or result.shape != (size,) or result.device != self.device:
             raise ValueError(f"Expected a same-device one-dimensional array of size {size}.")
         return result
-
-
-@wp.kernel
-def _initialize_rng(seed: int, states: wp.array(dtype=wp.uint32)):
-    i = wp.tid()
-    states[i] = wp.rand_init(seed, i)
 
 
 @wp.kernel

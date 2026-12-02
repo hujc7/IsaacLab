@@ -20,16 +20,12 @@ side effect of asset construction.
 
 from __future__ import annotations
 
-import json
 import logging
-import tempfile
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from operator import attrgetter
 from typing import Any
-
-import torch
 
 from pxr import Sdf, Usd, UsdPhysics
 
@@ -37,7 +33,7 @@ from ...actuators.actuator_bam_cfg import BAM_DRIVE_API, BAM_MODEL_FLAGS, BamAct
 from ...actuators.actuator_base import ActuatorBase
 from ...actuators.actuator_base_cfg import ActuatorBaseCfg, _is_implicit_actuator_cfg
 from ...actuators.actuator_net import ActuatorNetLSTM, ActuatorNetMLP
-from ...actuators.actuator_net_cfg import ActuatorNetLSTMCfg, ActuatorNetMLPCfg
+from ...actuators.actuator_net_cfg import ActuatorNetLSTMCfg, ActuatorNetMLPCfg, resolve_network_config
 from ...actuators.actuator_pd import DCMotor, DelayedPDActuator, IdealPDActuator, RemotizedPDActuator
 from ...actuators.actuator_pd_cfg import (
     DCMotorCfg,
@@ -46,7 +42,6 @@ from ...actuators.actuator_pd_cfg import (
     RemotizedPDActuatorCfg,
 )
 from ...utils import validate
-from ...utils.assets import retrieve_file_path
 from ...utils.backend_utils import FactoryBase
 from ...utils.string import (
     find_unique_string_name,
@@ -476,17 +471,8 @@ def _exported_model_path(cfg: ActuatorNetMLPCfg | ActuatorNetLSTMCfg, joint_name
     """Return a configured neural checkpoint for every joint, or no overrides when the checkpoint is unset."""
     if cfg.network_file is None:
         return {}
-    meta: dict[str, Any] = {}
-    if isinstance(cfg, ActuatorNetMLPCfg):
-        meta["model_type"] = "mlp"
-        meta["input_order"] = cfg.input_order
-        meta["input_idx"] = list(cfg.input_idx)
-        meta["pos_scale"] = cfg.pos_scale
-        meta["vel_scale"] = cfg.vel_scale
-        meta["torque_scale"] = cfg.torque_scale
-    else:
-        meta["model_type"] = "lstm"
-    return dict.fromkeys(joint_names, Sdf.AssetPath(resave_checkpoint_with_metadata(cfg.network_file, meta)))
+    resolved = resolve_network_config(cfg)
+    return dict.fromkeys(joint_names, Sdf.AssetPath(resolved.network_file))
 
 
 def _bam_value(
@@ -603,67 +589,3 @@ _ACTUATOR_LAYOUTS: dict[type, ActuatorLayout] = {
 def _actuator_layout(cfg: ActuatorBaseCfg) -> ActuatorLayout | None:
     """Return the Newton actuator layout of *cfg*'s type, or None if Newton cannot author it."""
     return next((_ACTUATOR_LAYOUTS[cls] for cls in type(cfg).__mro__ if cls in _ACTUATOR_LAYOUTS), None)
-
-
-def resave_checkpoint_with_metadata(original_path: str, metadata: dict[str, Any]) -> str:
-    """Re-save a neural-network checkpoint with updated metadata.
-
-    Resolves the configured path through the shared asset cache, loads the
-    original TorchScript checkpoint, merges *metadata* into any existing
-    metadata (Lab config values take precedence), and exports Newton's ``.pt2``
-    format with a dynamic batch dimension. The temporary file persists for the
-    lifetime of the process.
-
-    Args:
-        original_path: Path or URL of a TorchScript actuator checkpoint.
-        metadata: Overrides for the checkpoint's metadata. The merged metadata must include
-            ``model_type`` (``"mlp"`` or ``"lstm"``) and, for MLP models, ``input_idx``.
-
-    Returns:
-        Path to the temporary ``.pt2`` checkpoint.
-    """
-    # Deferred: importing the converter loads torch._dynamo, which adds seconds to every articulation spawn.
-    from torch._export.converter import TS2EPConverter  # noqa: PLC0415
-
-    local_path = retrieve_file_path(original_path)
-
-    extra_files: dict[str, str] = {"metadata.json": ""}
-    try:
-        net = torch.jit.load(local_path, map_location="cpu", _extra_files=extra_files)
-        existing_meta = json.loads(extra_files["metadata.json"]) if extra_files["metadata.json"] else {}
-    except Exception as exc:
-        raise ValueError(f"Cannot load checkpoint at '{original_path}'; expected a TorchScript archive") from exc
-
-    merged = {**existing_meta, **metadata}
-    batch = torch.export.Dim("batch")
-    if merged["model_type"] == "lstm":
-        weights = net.lstm.state_dict()
-        merged["num_layers"] = len(weights) // 4
-        merged["hidden_size"] = weights["weight_hh_l0"].shape[1]
-        state_shape = (merged["num_layers"], 3, merged["hidden_size"])
-        inputs = (torch.zeros(3, 1, 2), (torch.zeros(state_shape), torch.zeros(state_shape)))
-        dynamic_shapes = ({0: batch}, ({1: batch}, {1: batch}))
-    else:
-        inputs = (torch.zeros(3, 2 * len(merged["input_idx"])),)
-        dynamic_shapes = ({0: batch},)
-
-    converter = TS2EPConverter(net.eval(), inputs)
-    # Fold TorchScript's rank checks before converting LSTM control flow.
-    torch._C._jit_pass_peephole(converter.ts_graph, False)
-    torch._C._jit_pass_constant_propagation(converter.ts_graph)
-    program = converter.convert()
-    graph = program.module(check_guards=False)
-    # Lifted LSTM weights must move with the module when Newton selects its device.
-    for name, tensor in program.constants.items():
-        if isinstance(tensor, torch.Tensor):
-            delattr(graph, name)
-            graph.register_buffer(name, tensor)
-    # The converter specializes LSTM batches; export the graph with an explicit batch contract.
-    program = torch.export.export(graph, inputs, dynamic_shapes=dynamic_shapes)
-
-    with tempfile.NamedTemporaryFile(suffix=".pt2", delete=False) as tmp:
-        tmp_path = tmp.name
-    extra_out = {"metadata.json": json.dumps(merged)}
-    torch.export.save(program, tmp_path, extra_files=extra_out)
-
-    return tmp_path

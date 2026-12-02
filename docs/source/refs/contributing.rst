@@ -430,6 +430,8 @@ before changing an interface. Apply these rules when adding code or cleaning up 
   a one-line helper merely to rename an obvious operation. Introduce a helper when it removes meaningful
   duplication or gives a coherent, non-trivial operation a useful name; its benefit should outweigh the
   need to jump to another definition to understand the caller.
+  Keep concrete actuator lifecycles direct. Do not introduce an intermediate base class solely to share
+  short initialization and kernel-launch wiring; reuse the computation kernel directly.
   When retiring a workflow, remove its unused helper chains and tests that only preserve those helpers.
   Name nontrivial predicates when that makes a branch easier to read, keeping the operation inline.
   Avoid aliases such as ``cfg = visualizer.cfg`` that only shorten direct attribute access.
@@ -439,6 +441,11 @@ before changing an interface. Apply these rules when adding code or cleaning up 
   required attribute; express optional fields explicitly in the interface.
   Use concrete defaults for known empty selections. Reserve ``None`` for a distinct policy or lifecycle
   state, such as choosing an environment's frame rate or waiting for a client to connect.
+* Translate legacy neural checkpoint configurations before runtime setup and share checkpoint preparation
+  across Isaac Lab and Newton in the actuator config translation. Keep the actuator checkpoint contract out
+  of generic IO utilities and independent of simulation device and environment count. Keep preprocessing
+  validation in the actuator config's ``validate_config``.
+  Declare random-stream identity explicitly; do not derive it by serializing unrelated configuration fields.
 * Give each piece of state and validation one owner. Consumers should use the owner's contract instead
   of repairing results or maintaining duplicate state. Cache derived values only when their lifetime and
   invalidation are clear; do not expose mutable cached results for callers to modify accidentally.

@@ -5,6 +5,7 @@
 
 """Tests for the PhysX-side Newton actuator adapter and its host runtime."""
 
+import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,6 +30,7 @@ from pxr import Sdf, Usd, UsdGeom, UsdPhysics
 
 from isaaclab.actuators import (
     ActuatorBaseCfg,
+    ActuatorNetLSTMCfg,
     ActuatorNetMLPCfg,
     DCMotor,
     DCMotorCfg,
@@ -36,13 +38,13 @@ from isaaclab.actuators import (
     IdealPDActuatorCfg,
     RemotizedPDActuatorCfg,
 )
+from isaaclab.actuators.actuator_net_cfg import resolve_network_config
 from isaaclab.actuators.newton import NewtonActuatorAdapter
 from isaaclab.actuators.newton.physx_runtime import PhysxActuatorRuntime
 from isaaclab.sim import SimulationCfg, SimulationContext
 from isaaclab.sim.schemas.schemas_actuators import (
     author_actuator_prims,
     define_actuator_properties,
-    resave_checkpoint_with_metadata,
 )
 from isaaclab.test.utils import DeviceScope, test_devices
 from isaaclab.test.utils.actuator_equivalence import make_dummy_lstm_checkpoint, make_dummy_mlp_checkpoint
@@ -165,8 +167,8 @@ def test_checkpoint_metadata_rejects_pickle_without_deserializing(monkeypatch, t
     torch.save({"model": _PickleMarker(str(marker_path))}, checkpoint_path)
     monkeypatch.setattr("isaaclab.utils.assets.retrieve_file_path", lambda _: str(checkpoint_path))
 
-    with pytest.raises(ValueError, match="expected a TorchScript archive"):
-        resave_checkpoint_with_metadata(str(checkpoint_path), {})
+    with pytest.raises(RuntimeError):
+        resolve_network_config(ActuatorNetLSTMCfg(network_file=str(checkpoint_path)))
 
     assert not marker_path.exists()
 
@@ -204,13 +206,30 @@ def test_checkpoint_export_preserves_metadata_and_variable_batches(kind, device)
     path = make_dummy_mlp_checkpoint() if kind == "mlp" else make_dummy_lstm_checkpoint()
     converted_path = None
     try:
-        original = torch.jit.load(path).eval()
-        converted_path = resave_checkpoint_with_metadata(path, {"model_type": kind, "torque_scale": 3.0})
-        converted, metadata = load_checkpoint(converted_path)
-        original, converted = original.to(device), converted.to(device)
+        extra = {"metadata.json": ""}
+        original = torch.jit.load(path, _extra_files=extra).eval()
+        source_metadata = {**json.loads(extra["metadata.json"]), "training_run": "fixture"}
+        torch.jit.save(original, path, _extra_files={"metadata.json": json.dumps(source_metadata)})
+        cfg = (
+            ActuatorNetMLPCfg(
+                network_file=path,
+                input_order="pos_vel",
+                input_idx=[0, 1, 2],
+                pos_scale=1.0,
+                vel_scale=0.5,
+                torque_scale=3.0,
+            )
+            if kind == "mlp"
+            else ActuatorNetLSTMCfg(network_file=path)
+        )
+        converted_path = resolve_network_config(cfg).network_file
+        assert cfg.network_file == path
+        converted, metadata = load_checkpoint(converted_path, device=device)
+        original = original.to(device)
         assert metadata["model_type"] == kind
-        assert metadata["torque_scale"] == 3.0
+        assert metadata["training_run"] == "fixture"
         if kind == "mlp":
+            assert metadata["torque_scale"] == 3.0
             assert metadata["input_idx"] == [0, 1, 2]
             assert metadata["vel_scale"] == 0.5
         else:
@@ -222,7 +241,12 @@ def test_checkpoint_export_preserves_metadata_and_variable_batches(kind, device)
                 hidden = torch.randn(1, batch_size, 4, device=device)
                 cell = torch.randn_like(hidden)
                 args = (torch.randn(batch_size, 1, 2, device=device), (hidden, cell))
-            torch.testing.assert_close(converted(*args), original(*args))
+            buffers = [args[0]] if kind == "mlp" else [args[0].reshape(1, batch_size, 2), *args[1]]
+            actual = converted({spec.name: wp.from_torch(value) for spec, value in zip(converted.inputs, buffers)})
+            expected = original(*args)
+            values = [expected] if kind == "mlp" else [expected[0], *expected[1]]
+            for spec, value in zip(converted.outputs, values):
+                torch.testing.assert_close(wp.to_torch(actual[spec.name]), value.reshape(actual[spec.name].shape))
     finally:
         Path(path).unlink()
         if converted_path is not None:
@@ -339,10 +363,18 @@ def test_configuration_overrides_only_the_values_it_sets(tmp_path, caplog):
     asset.GetPrimAtPath("/World/Robot/remote_keep_actuator").GetRelationship("newton:targets").SetTargets(
         ["/World/Robot/remote_keep"]
     )
-    checkpoint = tmp_path / "mlp.pt2"
+    checkpoint = tmp_path / "mlp.onnx"
     original = make_dummy_mlp_checkpoint()
     try:
-        Path(resave_checkpoint_with_metadata(original, {"model_type": "mlp"})).replace(checkpoint)
+        cfg = ActuatorNetMLPCfg(
+            network_file=original,
+            input_order="pos_vel",
+            input_idx=[0, 1, 2],
+            pos_scale=1.0,
+            vel_scale=0.5,
+            torque_scale=2.0,
+        )
+        Path(resolve_network_config(cfg).network_file).replace(checkpoint)
     finally:
         Path(original).unlink()
     joint = UsdPhysics.RevoluteJoint.Define(asset, "/World/Robot/mlp")

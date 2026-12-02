@@ -81,6 +81,12 @@ class RayCasterCfg(SensorBaseCfg):
     CPU queries and the static Warp-mesh implementations run eagerly.
     """
 
+    drift_seed: int = 0
+    """Seed mixed with the environment seed for drift. Set different values for independent sensor streams.
+
+    Visualization, offsets, and other sensor settings do not change the stream.
+    """
+
     drift_range: tuple[float, float] = (0.0, 0.0)
     """The range of drift (in meters) to add to the ray starting positions (xyz) in world frame. Defaults to (0.0, 0.0).
 
